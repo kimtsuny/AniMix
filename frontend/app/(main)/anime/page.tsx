@@ -14,7 +14,7 @@ import {
     getUpcomingAnime,
 } from "@/features/anime";
 import type { HeroAnime, SectionAnime } from "@/features/anime";
-import { useEffect } from "react";
+
 
 function extractData<T>(result: PromiseSettledResult<T>, fallback: T): T {
     return result.status === "fulfilled" ? result.value : fallback;
