@@ -15,6 +15,12 @@ import {
 import { scoreCandidate, type CandidateScoreResult } from "./candidate-scorer.js";
 import { classifyTitle } from "./candidate-classifier.js";
 import { isSameLogicalSeriesSeason } from "./season-classifier.js";
+import { deepStrictEqual } from "node:assert/strict";
+import {
+  traceEvent,
+  traceIncrement,
+  traceStep,
+} from "../../../utils/performance-tracer.js";
 
 export interface PlannedPart {
   partNumber: number;
@@ -302,7 +308,11 @@ const MAX_PROVIDER_CANDIDATE_RETRIES = 2;
 export async function resolveBoundedSeriesStructure(
   anilistId: number
 ): Promise<BoundedSeriesStructure> {
-  const requestedAnime = await getAnimeById(anilistId);
+  const requestedAnime = await traceStep(
+    "bounded-structure-requested-anime",
+    () => getAnimeById(anilistId),
+    { anilistId }
+  );
   let inspectedCount = 0;
 
   // 1. Identify Series Root (bounded backward walk through PREQUEL, max 2 steps)
@@ -311,75 +321,88 @@ export async function resolveBoundedSeriesStructure(
   const backwardVisited = new Set<number>([requestedAnime.id]);
   let backwardSteps = 0;
 
-  while (
-    backwardSteps < MAX_BACKWARD_STEPS &&
-    inspectedCount < MAX_RELATION_NODES_INSPECTED
-  ) {
-    const prequelEdges = (currentBackward.relations?.edges ?? []).filter(
-      (e) => e.relationType === "PREQUEL" && e.node?.type === "ANIME"
-    );
-    if (prequelEdges.length === 0) break;
-
-    const unvisitedEdges = prequelEdges.filter(
-      (e) => !backwardVisited.has(e.node.id)
-    );
-    if (unvisitedEdges.length === 0) break;
-
-    const validPrequelEdges: AniListRelation[] = [];
-    for (const edge of unvisitedEdges) {
-      if (inspectedCount >= MAX_RELATION_NODES_INSPECTED) break;
-      inspectedCount++;
-      backwardVisited.add(edge.node.id);
-
-      // Check if prequel is genuine prior season using ONLY edge.node metadata
-      const isSame = isSameLogicalSeriesSeason(
-        currentBackward,
-        edge.node,
-        "PREQUEL"
-      );
-      if (isSame) {
-        validPrequelEdges.push(edge);
-      }
-    }
-
-    if (validPrequelEdges.length === 0) break;
-
-    // Batch fetch candidate basic metadata
-    const candidateIds = validPrequelEdges.map((e) => e.node.id);
-    const uniqueCandidateIds = Array.from(new Set(candidateIds));
-    const idsToFetch = uniqueCandidateIds.filter(
-      (id) => id !== requestedAnime.id
-    );
-
-    let fetchedMap = new Map<number, AniListAnime>();
-    if (idsToFetch.length > 0) {
-      try {
-        const fetched = await getAnimeBasicByIds(idsToFetch);
-        for (const a of fetched) {
-          fetchedMap.set(a.id, a);
-        }
-      } catch (err: any) {
-        console.warn(
-          `[BoundedResolver] Failed to batch fetch prequel anime IDs [${idsToFetch.join(
-            ", "
-          )}]: ${err.message}`
+  await traceStep(
+    "bounded-structure-backward-walk",
+    async (span) => {
+      let batchCalls = 0;
+      while (
+        backwardSteps < MAX_BACKWARD_STEPS &&
+        inspectedCount < MAX_RELATION_NODES_INSPECTED
+      ) {
+        const prequelEdges = (currentBackward.relations?.edges ?? []).filter(
+          (e) => e.relationType === "PREQUEL" && e.node?.type === "ANIME"
         );
-        break;
+        if (prequelEdges.length === 0) break;
+
+        const unvisitedEdges = prequelEdges.filter(
+          (e) => !backwardVisited.has(e.node.id)
+        );
+        if (unvisitedEdges.length === 0) break;
+
+        const validPrequelEdges: AniListRelation[] = [];
+        for (const edge of unvisitedEdges) {
+          if (inspectedCount >= MAX_RELATION_NODES_INSPECTED) break;
+          inspectedCount++;
+          backwardVisited.add(edge.node.id);
+
+          // Check if prequel is genuine prior season using ONLY edge.node metadata
+          const isSame = isSameLogicalSeriesSeason(
+            currentBackward,
+            edge.node,
+            "PREQUEL"
+          );
+          if (isSame) {
+            validPrequelEdges.push(edge);
+          }
+        }
+
+        if (validPrequelEdges.length === 0) break;
+
+        // Batch fetch candidate basic metadata
+        const candidateIds = validPrequelEdges.map((e) => e.node.id);
+        const uniqueCandidateIds = Array.from(new Set(candidateIds));
+        const idsToFetch = uniqueCandidateIds.filter(
+          (id) => id !== requestedAnime.id
+        );
+
+        let fetchedMap = new Map<number, AniListAnime>();
+        if (idsToFetch.length > 0) {
+          try {
+            batchCalls++;
+            const fetched = await getAnimeBasicByIds(idsToFetch);
+            for (const a of fetched) {
+              fetchedMap.set(a.id, a);
+            }
+          } catch (err: any) {
+            console.warn(
+              `[BoundedResolver] Failed to batch fetch prequel anime IDs [${idsToFetch.join(
+                ", "
+              )}]: ${err.message}`
+            );
+            break;
+          }
+        }
+
+        const nextRootId = validPrequelEdges[0].node.id;
+        const nextRoot =
+          nextRootId === requestedAnime.id
+            ? requestedAnime
+            : fetchedMap.get(nextRootId);
+
+        if (!nextRoot) break;
+
+        seriesRoot = nextRoot;
+        currentBackward = nextRoot;
+        backwardSteps++;
       }
-    }
-
-    const nextRootId = validPrequelEdges[0].node.id;
-    const nextRoot =
-      nextRootId === requestedAnime.id
-        ? requestedAnime
-        : fetchedMap.get(nextRootId);
-
-    if (!nextRoot) break;
-
-    seriesRoot = nextRoot;
-    currentBackward = nextRoot;
-    backwardSteps++;
-  }
+      span.addMetadata({
+        backwardSteps,
+        batchCalls,
+        seriesRootId: seriesRoot.id,
+      });
+    },
+    { anilistId }
+  );
 
   // 2. Collect genuine seasons forward from seriesRoot (bounded forward walk through SEQUEL, max 4 steps)
   const seasonEntries: AniListAnime[] = [seriesRoot];
@@ -387,90 +410,104 @@ export async function resolveBoundedSeriesStructure(
   let currentFrontier: AniListAnime[] = [seriesRoot];
   let forwardSteps = 0;
 
-  while (
-    forwardSteps < MAX_FORWARD_STEPS &&
-    currentFrontier.length > 0 &&
-    inspectedCount < MAX_RELATION_NODES_INSPECTED
-  ) {
-    const candidateEdgesToFetch: Array<{
-      parent: AniListAnime;
-      edge: AniListRelation;
-    }> = [];
+  await traceStep(
+    "bounded-structure-forward-walk",
+    async (span) => {
+      let batchCalls = 0;
+      while (
+        forwardSteps < MAX_FORWARD_STEPS &&
+        currentFrontier.length > 0 &&
+        inspectedCount < MAX_RELATION_NODES_INSPECTED
+      ) {
+        const candidateEdgesToFetch: Array<{
+          parent: AniListAnime;
+          edge: AniListRelation;
+        }> = [];
 
-    for (const parentAnime of currentFrontier) {
-      const sequelEdges = (parentAnime.relations?.edges ?? []).filter(
-        (e) => e.relationType === "SEQUEL" && e.node?.type === "ANIME"
-      );
+        for (const parentAnime of currentFrontier) {
+          const sequelEdges = (parentAnime.relations?.edges ?? []).filter(
+            (e) => e.relationType === "SEQUEL" && e.node?.type === "ANIME"
+          );
 
-      for (const edge of sequelEdges) {
-        if (forwardVisited.has(edge.node.id)) continue;
-        if (inspectedCount >= MAX_RELATION_NODES_INSPECTED) break;
+          for (const edge of sequelEdges) {
+            if (forwardVisited.has(edge.node.id)) continue;
+            if (inspectedCount >= MAX_RELATION_NODES_INSPECTED) break;
 
-        inspectedCount++;
-        forwardVisited.add(edge.node.id);
+            inspectedCount++;
+            forwardVisited.add(edge.node.id);
 
-        // Check if sequel is genuine season using ONLY edge.node metadata
-        const isSame = isSameLogicalSeriesSeason(
-          parentAnime,
-          edge.node,
-          "SEQUEL"
+            // Check if sequel is genuine season using ONLY edge.node metadata
+            const isSame = isSameLogicalSeriesSeason(
+              parentAnime,
+              edge.node,
+              "SEQUEL"
+            );
+            if (isSame) {
+              candidateEdgesToFetch.push({ parent: parentAnime, edge });
+            }
+          }
+
+          if (inspectedCount >= MAX_RELATION_NODES_INSPECTED) break;
+        }
+
+        if (candidateEdgesToFetch.length === 0) break;
+
+        // Deduplicate candidate IDs to fetch
+        const candidateIds = candidateEdgesToFetch.map((c) => c.edge.node.id);
+        const uniqueCandidateIds = Array.from(new Set(candidateIds));
+        const idsToFetch = uniqueCandidateIds.filter(
+          (id) => id !== requestedAnime.id
         );
-        if (isSame) {
-          candidateEdgesToFetch.push({ parent: parentAnime, edge });
+
+        let fetchedMap = new Map<number, AniListAnime>();
+        if (idsToFetch.length > 0) {
+          try {
+            batchCalls++;
+            const fetched = await getAnimeBasicByIds(idsToFetch);
+            for (const a of fetched) {
+              fetchedMap.set(a.id, a);
+            }
+          } catch (err: any) {
+            console.warn(
+              `[BoundedResolver] Failed to batch fetch sequel anime IDs [${idsToFetch.join(
+                ", "
+              )}]: ${err.message}`
+            );
+          }
         }
+
+        const nextFrontier: AniListAnime[] = [];
+
+        for (const { edge } of candidateEdgesToFetch) {
+          const anime =
+            edge.node.id === requestedAnime.id
+              ? requestedAnime
+              : fetchedMap.get(edge.node.id);
+
+          if (anime) {
+            if (!seasonEntries.some((e) => e.id === anime.id)) {
+              seasonEntries.push(anime);
+            }
+            if (!nextFrontier.some((e) => e.id === anime.id)) {
+              nextFrontier.push(anime);
+            }
+          }
+        }
+
+        if (nextFrontier.length === 0) break;
+
+        currentFrontier = nextFrontier;
+        forwardSteps++;
       }
-
-      if (inspectedCount >= MAX_RELATION_NODES_INSPECTED) break;
-    }
-
-    if (candidateEdgesToFetch.length === 0) break;
-
-    // Deduplicate candidate IDs to fetch
-    const candidateIds = candidateEdgesToFetch.map((c) => c.edge.node.id);
-    const uniqueCandidateIds = Array.from(new Set(candidateIds));
-    const idsToFetch = uniqueCandidateIds.filter(
-      (id) => id !== requestedAnime.id
-    );
-
-    let fetchedMap = new Map<number, AniListAnime>();
-    if (idsToFetch.length > 0) {
-      try {
-        const fetched = await getAnimeBasicByIds(idsToFetch);
-        for (const a of fetched) {
-          fetchedMap.set(a.id, a);
-        }
-      } catch (err: any) {
-        console.warn(
-          `[BoundedResolver] Failed to batch fetch sequel anime IDs [${idsToFetch.join(
-            ", "
-          )}]: ${err.message}`
-        );
-      }
-    }
-
-    const nextFrontier: AniListAnime[] = [];
-
-    for (const { edge } of candidateEdgesToFetch) {
-      const anime =
-        edge.node.id === requestedAnime.id
-          ? requestedAnime
-          : fetchedMap.get(edge.node.id);
-
-      if (anime) {
-        if (!seasonEntries.some((e) => e.id === anime.id)) {
-          seasonEntries.push(anime);
-        }
-        if (!nextFrontier.some((e) => e.id === anime.id)) {
-          nextFrontier.push(anime);
-        }
-      }
-    }
-
-    if (nextFrontier.length === 0) break;
-
-    currentFrontier = nextFrontier;
-    forwardSteps++;
-  }
+      span.addMetadata({
+        forwardSteps,
+        batchCalls,
+        inspectedCount,
+        seasonEntriesFound: seasonEntries.length,
+      });
+    },
+    { seriesRootId: seriesRoot.id }
+  );
 
   // Ensure requested anime is always present
   if (!seasonEntries.some((e) => e.id === requestedAnime.id)) {
@@ -549,45 +586,109 @@ export async function discoverCandidatesForSeason(
   rootAnime: AniListAnime,
   provider: MappingProviderName = "anikoto"
 ): Promise<DiscoveredCandidate[]> {
-  const candidateMap = new Map<string, DiscoveredCandidate>();
-  const toHarvest: AniListAnime[] = [targetGroup.primaryAnilistAnime];
+  return traceStep(
+    "discover-candidates-for-season",
+    async (seasonSpan) => {
+      const candidateMap = new Map<string, DiscoveredCandidate>();
+      const toHarvest: AniListAnime[] = [targetGroup.primaryAnilistAnime];
 
-  for (const rel of targetGroup.relatedAnilistEntries) {
-    if (!toHarvest.some((e) => e.id === rel.id)) {
-      toHarvest.push(rel);
-    }
-  }
-
-  for (const entry of toHarvest) {
-    try {
-      const disc = await discoverCandidatesForAnime(entry, provider);
-      for (const c of disc.candidates) {
-        if (!candidateMap.has(c.providerId)) {
-          candidateMap.set(c.providerId, c);
+      for (const rel of targetGroup.relatedAnilistEntries) {
+        if (!toHarvest.some((e) => e.id === rel.id)) {
+          toHarvest.push(rel);
         }
       }
-    } catch (err: any) {
-      console.warn(
-        `[Planner] Candidate discovery failed for entry #${entry.id} (${provider}): ${err.message}`
-      );
-    }
-  }
 
-  // If targetGroup has no candidates and is a subsequent season, fallback to rootAnime title search
-  if (candidateMap.size === 0 && targetGroup.primaryAnilistAnime.id !== rootAnime.id) {
-    try {
-      const disc = await discoverCandidatesForAnime(rootAnime, provider);
-      for (const c of disc.candidates) {
-        if (!candidateMap.has(c.providerId)) {
-          candidateMap.set(c.providerId, c);
+      let entriesSearched = 0;
+      let rawCandidatesReturned = 0;
+      let usedRootFallback = false;
+
+      for (const entry of toHarvest) {
+        entriesSearched++;
+        traceIncrement("entriesSearched");
+        try {
+          const disc = await traceStep(
+            "discover-candidates-for-entry",
+            async (entrySpan) => {
+              const res = await discoverCandidatesForAnime(entry, provider);
+              entrySpan.addMetadata({
+                anilistId: entry.id,
+                provider,
+                queriesCount: res.searchQueries.length,
+                candidateCount: res.candidates.length,
+              });
+              return res;
+            },
+            {
+              anilistId: entry.id,
+              provider,
+              isRootFallback: false,
+            }
+          );
+          rawCandidatesReturned += disc.candidates.length;
+          for (const c of disc.candidates) {
+            if (!candidateMap.has(c.providerId)) {
+              candidateMap.set(c.providerId, c);
+            }
+          }
+        } catch (err: any) {
+          console.warn(
+            `[Planner] Candidate discovery failed for entry #${entry.id} (${provider}): ${err.message}`
+          );
         }
       }
-    } catch (err: any) {
-      // ignore
-    }
-  }
 
-  return Array.from(candidateMap.values());
+      // If targetGroup has no candidates and is a subsequent season, fallback to rootAnime title search
+      if (candidateMap.size === 0 && targetGroup.primaryAnilistAnime.id !== rootAnime.id) {
+        usedRootFallback = true;
+        entriesSearched++;
+        traceIncrement("entriesSearched");
+        try {
+          const disc = await traceStep(
+            "discover-candidates-for-entry",
+            async (entrySpan) => {
+              const res = await discoverCandidatesForAnime(rootAnime, provider);
+              entrySpan.addMetadata({
+                anilistId: rootAnime.id,
+                provider,
+                queriesCount: res.searchQueries.length,
+                candidateCount: res.candidates.length,
+              });
+              return res;
+            },
+            {
+              anilistId: rootAnime.id,
+              provider,
+              isRootFallback: true,
+            }
+          );
+          rawCandidatesReturned += disc.candidates.length;
+          for (const c of disc.candidates) {
+            if (!candidateMap.has(c.providerId)) {
+              candidateMap.set(c.providerId, c);
+            }
+          }
+        } catch (err: any) {
+          // ignore
+        }
+      }
+
+      seasonSpan.addMetadata({
+        provider,
+        seasonNumber: targetGroup.logicalSeasonNumber,
+        entriesSearched,
+        rawCandidatesReturned,
+        uniqueCandidates: candidateMap.size,
+        usedRootFallback,
+      });
+
+      return Array.from(candidateMap.values());
+    },
+    {
+      provider,
+      seasonNumber: targetGroup.logicalSeasonNumber,
+      primaryAnilistId: targetGroup.primaryAnilistAnime.id,
+    }
+  );
 }
 
 /**
@@ -598,156 +699,241 @@ export async function planSeasonFromCandidates(
   group: LogicalSeasonDefinition,
   allCandidates: DiscoveredCandidate[]
 ): Promise<PlannedSeason> {
-  const target = group.primaryAnilistAnime;
-  const scoredList = allCandidates.map((cand) =>
-    scoreCandidate(target, cand)
-  );
+  return traceStep(
+    "plan-season-from-candidates",
+    async (planSpan) => {
+      const target = group.primaryAnilistAnime;
+      const scoredList = allCandidates.map((cand) =>
+        scoreCandidate(target, cand)
+      );
 
-  scoredList.sort((a, b) => b.score - a.score);
+      scoredList.sort((a, b) => b.score - a.score);
 
-  // Consider candidates with decision === "MATCHED" or score >= 0.72
-  const viable = scoredList.filter(
-    (c) => c.decision === "MATCHED" || c.score >= 0.72
-  );
+      // Consider candidates with decision === "MATCHED" or score >= 0.72
+      const viable = scoredList.filter(
+        (c) => c.decision === "MATCHED" || c.score >= 0.72
+      );
 
-  const skippedCandidates: Array<{
-    providerId: string;
-    title: string;
-    reason: string;
-  }> = [];
+      const skippedCandidates: Array<{
+        providerId: string;
+        title: string;
+        reason: string;
+      }> = [];
 
-  // Group viable candidates by partNumber
-  const candidatesByPart = new Map<number, typeof viable>();
-  for (const match of viable) {
-    const pMain = match.candidate.parsedMain;
-    const pEn = match.candidate.parsedEnglish;
-    const rawPart =
-      pMain.partNumber ??
-      pEn?.partNumber ??
-      pMain.courNumber ??
-      pEn?.courNumber ??
-      1;
+      // Group viable candidates by partNumber
+      const candidatesByPart = new Map<number, typeof viable>();
+      for (const match of viable) {
+        const pMain = match.candidate.parsedMain;
+        const pEn = match.candidate.parsedEnglish;
+        const rawPart =
+          pMain.partNumber ??
+          pEn?.partNumber ??
+          pMain.courNumber ??
+          pEn?.courNumber ??
+          1;
 
-    if (!candidatesByPart.has(rawPart)) {
-      candidatesByPart.set(rawPart, []);
-    }
-    candidatesByPart.get(rawPart)!.push(match);
-  }
-
-  const validParts: Array<{
-    candidate: DiscoveredCandidate;
-    partNumber: number;
-    actualUnits: Array<{
-      providerNumber: number;
-      title: string;
-      id: string;
-    }>;
-  }> = [];
-
-  // For each detected part number, try the best candidate first!
-  const sortedPartNumbers = Array.from(candidatesByPart.keys()).sort((a, b) => a - b);
-
-  for (const partNum of sortedPartNumbers) {
-    const partCandidates = candidatesByPart.get(partNum)!;
-    let retries = 0;
-
-    for (const match of partCandidates) {
-      if (retries > MAX_PROVIDER_CANDIDATE_RETRIES) break;
-
-      try {
-        let rawUnits: Array<{ number: number; title?: string; id: string }> | null = null;
-        if (match.candidate.provider === "anikoto") {
-          const kotoUnits = await aniKotoProvider.getEpisodes(
-            match.candidate.providerId
-          );
-          if (kotoUnits && kotoUnits.length > 0) {
-            rawUnits = kotoUnits.map((u) => ({
-              number: u.number,
-              title: u.title || `Episode ${u.number}`,
-              id: u.id,
-            }));
-          }
-        } else {
-          const paradiseUnits = await animeParadiseProvider.getEpisodes(
-            match.candidate.providerId
-          );
-          if (paradiseUnits && paradiseUnits.length > 0) {
-            rawUnits = paradiseUnits.map((u) => ({
-              number: u.number,
-              title: u.title || `Episode ${u.number}`,
-              id: u.id,
-            }));
-          }
+        if (!candidatesByPart.has(rawPart)) {
+          candidatesByPart.set(rawPart, []);
         }
-
-        if (!rawUnits || rawUnits.length === 0) {
-          skippedCandidates.push({
-            providerId: match.candidate.providerId,
-            title: match.candidate.title,
-            reason: "Provider episode endpoint returned 0 episodes",
-          });
-          retries++;
-          continue;
-        }
-
-        validParts.push({
-          candidate: match.candidate,
-          partNumber: partNum,
-          actualUnits: rawUnits.map((u) => ({
-            providerNumber: u.number,
-            title: u.title ?? `Episode ${u.number}`,
-            id: u.id,
-          })),
-        });
-        break; // Successfully resolved this part with the best candidate!
-      } catch (err: any) {
-        skippedCandidates.push({
-          providerId: match.candidate.providerId,
-          title: match.candidate.title,
-          reason: `Failed to fetch episodes: ${err.message}`,
-        });
-        retries++;
+        candidatesByPart.get(rawPart)!.push(match);
       }
+
+      const validParts: Array<{
+        candidate: DiscoveredCandidate;
+        partNumber: number;
+        actualUnits: Array<{
+          providerNumber: number;
+          title: string;
+          id: string;
+        }>;
+      }> = [];
+
+      // For each detected part number, try the best candidate first!
+      const sortedPartNumbers = Array.from(candidatesByPart.keys()).sort((a, b) => a - b);
+
+      for (const partNum of sortedPartNumbers) {
+        const partCandidates = candidatesByPart.get(partNum)!;
+        let retries = 0;
+
+        for (const match of partCandidates) {
+          if (retries > MAX_PROVIDER_CANDIDATE_RETRIES) break;
+
+          const attempt = retries + 1;
+          if (retries > 0) {
+            traceIncrement("providerEpisodeRetries");
+          }
+
+          try {
+            const rawUnits = await traceStep(
+              "provider-episode-fetch",
+              async (fetchSpan) => {
+                traceIncrement("providerEpisodeFetches");
+                let fetchedUnits: Array<{ number: number; title?: string; id: string }> | null = null;
+                if (match.candidate.provider === "anikoto") {
+                  const kotoUnits = await aniKotoProvider.getEpisodes(
+                    match.candidate.providerId
+                  );
+                  if (kotoUnits && kotoUnits.length > 0) {
+                    fetchedUnits = kotoUnits.map((u) => ({
+                      number: u.number,
+                      title: u.title || `Episode ${u.number}`,
+                      id: u.id,
+                    }));
+                  }
+                } else {
+                  const paradiseUnits = await animeParadiseProvider.getEpisodes(
+                    match.candidate.providerId
+                  );
+                  if (paradiseUnits && paradiseUnits.length > 0) {
+                    fetchedUnits = paradiseUnits.map((u) => ({
+                      number: u.number,
+                      title: u.title || `Episode ${u.number}`,
+                      id: u.id,
+                    }));
+                  }
+                }
+                fetchSpan.addMetadata({
+                  episodesReturned: fetchedUnits?.length ?? 0,
+                });
+                return fetchedUnits;
+              },
+              {
+                partNumber: partNum,
+                provider: match.candidate.provider,
+                providerId: match.candidate.providerId,
+                attempt,
+                isRetry: retries > 0,
+                score: match.score,
+              }
+            );
+
+            if (!rawUnits || rawUnits.length === 0) {
+              traceIncrement("providerEpisodeEmptyResults");
+              traceEvent("provider-episode-empty", {
+                partNumber: partNum,
+                provider: match.candidate.provider,
+                providerId: match.candidate.providerId,
+                attempt,
+              });
+              skippedCandidates.push({
+                providerId: match.candidate.providerId,
+                title: match.candidate.title,
+                reason: "Provider episode endpoint returned 0 episodes",
+              });
+              retries++;
+              continue;
+            }
+
+            validParts.push({
+              candidate: match.candidate,
+              partNumber: partNum,
+              actualUnits: rawUnits.map((u) => ({
+                providerNumber: u.number,
+                title: u.title ?? `Episode ${u.number}`,
+                id: u.id,
+              })),
+            });
+            break; // Successfully resolved this part with the best candidate!
+          } catch (err: any) {
+            traceIncrement("providerEpisodeFailures");
+            traceEvent("provider-episode-failure", {
+              partNumber: partNum,
+              provider: match.candidate.provider,
+              providerId: match.candidate.providerId,
+              attempt,
+              error: err?.message ?? String(err),
+            });
+            skippedCandidates.push({
+              providerId: match.candidate.providerId,
+              title: match.candidate.title,
+              reason: `Failed to fetch episodes: ${err.message}`,
+            });
+            retries++;
+          }
+        }
+      }
+
+      const uniqueParts = validParts.sort((a, b) => a.partNumber - b.partNumber);
+
+      const partsWithOffsets: PlannedPart[] = [];
+      let currentOffset = 0;
+
+      for (const vp of uniqueParts) {
+        const uniqueEpNumbers = new Set(vp.actualUnits.map((u) => u.providerNumber));
+        const partEpCount = uniqueEpNumbers.size > 0 ? uniqueEpNumbers.size : vp.actualUnits.length;
+        const plannedEps = vp.actualUnits.map((u) => ({
+          providerNumber: u.providerNumber,
+          logicalNumber: u.providerNumber + currentOffset,
+          title: u.title,
+          id: u.id,
+        }));
+
+        partsWithOffsets.push({
+          partNumber: vp.partNumber,
+          provider: vp.candidate.provider,
+          providerId: vp.candidate.providerId,
+          title: vp.candidate.title,
+          episodeOffset: currentOffset,
+          episodeCount: partEpCount,
+          episodes: plannedEps,
+        });
+
+        currentOffset += partEpCount;
+      }
+
+      traceIncrement("partsPlanned", partsWithOffsets.length);
+
+      const topScored = scoredList[0];
+      traceEvent("season-matching-decision", {
+        seasonNumber: group.logicalSeasonNumber,
+        anilistId: target.id,
+        inputCandidatesCount: allCandidates.length,
+        viableCount: viable.length,
+        partsPlanned: partsWithOffsets.length,
+        totalEpisodes: currentOffset,
+        skippedCandidatesCount: skippedCandidates.length,
+        topCandidate: topScored
+          ? {
+              provider: topScored.candidate.provider,
+              providerId: topScored.candidate.providerId,
+              score: topScored.score,
+              decision: topScored.decision,
+            }
+          : null,
+        selectedParts: partsWithOffsets.map((p) => ({
+          partNumber: p.partNumber,
+          provider: p.provider,
+          providerId: p.providerId,
+          episodeOffset: p.episodeOffset,
+          episodeCount: p.episodeCount,
+        })),
+      });
+
+      planSpan.addMetadata({
+        scoredCount: scoredList.length,
+        viableCount: viable.length,
+        partsDetected: sortedPartNumbers.length,
+        partsPlanned: partsWithOffsets.length,
+        totalEpisodes: currentOffset,
+        skippedCandidatesCount: skippedCandidates.length,
+      });
+
+      return {
+        seasonNumber: group.logicalSeasonNumber,
+        anilistId: target.id,
+        title: group.displayTitle,
+        parts: partsWithOffsets,
+        totalEpisodes: currentOffset,
+        candidatesScored: scoredList,
+        skippedCandidates,
+      };
+    },
+    {
+      seasonNumber: group.logicalSeasonNumber,
+      anilistId: group.primaryAnilistAnime.id,
+      inputCandidatesCount: allCandidates.length,
     }
-  }
-
-  const uniqueParts = validParts.sort((a, b) => a.partNumber - b.partNumber);
-
-  const partsWithOffsets: PlannedPart[] = [];
-  let currentOffset = 0;
-
-  for (const vp of uniqueParts) {
-    const uniqueEpNumbers = new Set(vp.actualUnits.map((u) => u.providerNumber));
-    const partEpCount = uniqueEpNumbers.size > 0 ? uniqueEpNumbers.size : vp.actualUnits.length;
-    const plannedEps = vp.actualUnits.map((u) => ({
-      providerNumber: u.providerNumber,
-      logicalNumber: u.providerNumber + currentOffset,
-      title: u.title,
-      id: u.id,
-    }));
-
-    partsWithOffsets.push({
-      partNumber: vp.partNumber,
-      provider: vp.candidate.provider,
-      providerId: vp.candidate.providerId,
-      title: vp.candidate.title,
-      episodeOffset: currentOffset,
-      episodeCount: partEpCount,
-      episodes: plannedEps,
-    });
-
-    currentOffset += partEpCount;
-  }
-
-  return {
-    seasonNumber: group.logicalSeasonNumber,
-    anilistId: target.id,
-    title: group.displayTitle,
-    parts: partsWithOffsets,
-    totalEpisodes: currentOffset,
-    candidatesScored: scoredList,
-    skippedCandidates,
-  };
+  );
 }
 
 /**

@@ -13,6 +13,11 @@ import type {
 import type { StreamingProvider } from "../provider.interface.js";
 import { StreamProxyService } from "../stream-proxy.service.js";
 import { getAnimeById } from "../../anilist/anilist.service.js";
+import {
+  traceEvent,
+  traceIncrement,
+  traceStep,
+} from "../../../utils/performance-tracer.js";
 
 const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
@@ -74,66 +79,132 @@ export const aniKotoProvider: StreamingProvider = {
   },
 
   async getEpisodes(mediaId: string): Promise<IContentUnit[]> {
-    const isExplicitAnilist = mediaId.startsWith("anilist:");
-    const rawId = mediaId.replace(/^anilist:/, "").replace(/^anikoto:/, "").replace(/^megaplay:/, "");
-    const numericId = parseInt(rawId, 10);
+    return traceStep(
+      "anikoto-get-episodes",
+      async (getEpSpan) => {
+        const isExplicitAnilist = mediaId.startsWith("anilist:");
+        const rawId = mediaId.replace(/^anilist:/, "").replace(/^anikoto:/, "").replace(/^megaplay:/, "");
+        const numericId = parseInt(rawId, 10);
 
-    // Case 1: Try fetching real AniKoto series content units first (if not explicitly an AniList ID)
-    if (!isExplicitAnilist) {
-      try {
-        const units = await sdkAnikoto.fetchContentUnits(rawId);
-        if (units && units.length > 0) {
-          console.log(`[AniKoto Provider] Fetched ${units.length} catalog episode(s) for AniKoto series "${rawId}"`);
-          return units.map((u) => ({
-            ...u,
-            id: `anikoto:${u.id.replace(/^anikoto:/, "")}`,
-          }));
-        }
-      } catch (err: any) {
-        console.log(`[AniKoto Provider] Direct series fetch for "${rawId}" returned no units (${err.message}). Checking AniList ID fallback...`);
-      }
-    }
+        getEpSpan.addMetadata({
+          isExplicitAnilist,
+          rawId,
+          cacheStatus: "none",
+        });
 
-    // Case 2: Numeric AniList ID (from fallback or direct AniList ID)
-    if (!isNaN(numericId)) {
-      try {
-        let totalEpisodes = 1;
-        try {
-          const aniListAnime = await getAnimeById(numericId);
-          if (aniListAnime.episodes && aniListAnime.episodes > 0) {
-            totalEpisodes = aniListAnime.episodes;
-          }
-        } catch (err: any) {
-          console.warn(`[AniKoto Provider] AniList episode lookup failed: ${err.message}`);
-        }
-
-        // Fallback to MegaPlay content units if AniList metadata returned 1 or 0
-        if (totalEpisodes <= 1) {
+        // Case 1: Try fetching real AniKoto series content units first (if not explicitly an AniList ID)
+        if (!isExplicitAnilist) {
           try {
-            const units = await sdkMegaPlay.fetchContentUnits(String(numericId));
-            if (units.length > 1) {
-              totalEpisodes = units.length;
+            const units = await traceStep(
+              "anikoto-fetch-content-units",
+              async (fetchSpan) => {
+                traceIncrement("anikotoCatalogFetches");
+                const fetched = await sdkAnikoto.fetchContentUnits(rawId);
+                fetchSpan.addMetadata({
+                  catalogEpisodesCount: fetched?.length ?? 0,
+                  cacheStatus: "none",
+                });
+                return fetched;
+              },
+              { rawId, cacheStatus: "none" }
+            );
+            if (units && units.length > 0) {
+              console.log(`[AniKoto Provider] Fetched ${units.length} catalog episode(s) for AniKoto series "${rawId}"`);
+              getEpSpan.addMetadata({
+                source: "anikoto_catalog",
+                episodesReturned: units.length,
+              });
+              return units.map((u) => ({
+                ...u,
+                id: `anikoto:${u.id.replace(/^anikoto:/, "")}`,
+              }));
             }
-          } catch {
-            // keep totalEpisodes as 1
+          } catch (err: any) {
+            console.log(`[AniKoto Provider] Direct series fetch for "${rawId}" returned no units (${err.message}). Checking AniList ID fallback...`);
+            traceEvent("anikoto-direct-fetch-failed", {
+              rawId,
+              error: err?.message ?? String(err),
+            });
           }
         }
 
-        console.log(`[AniKoto Provider] Discovered ${totalEpisodes} episode(s) for AniList ID ${numericId}`);
+        // Case 2: Numeric AniList ID (from fallback or direct AniList ID)
+        if (!isNaN(numericId)) {
+          try {
+            traceIncrement("anikotoAnilistFallbacks");
+            traceEvent("anikoto-anilist-fallback-triggered", { numericId });
 
-        return Array.from({ length: totalEpisodes }, (_, i) => ({
-          id: `anikoto:${numericId}:${i + 1}`,
-          number: i + 1,
-          title: `Episode ${i + 1}`,
-          availableLanguages: ["sub", "dub"] as const,
-        }));
-      } catch (err: any) {
-        console.error(`[AniKoto Provider] getEpisodes error for AniList ID ${rawId}:`, err.message);
+            let totalEpisodes = 1;
+            try {
+              const aniListAnime = await traceStep(
+                "anikoto-anilist-fallback-lookup",
+                async (alSpan) => {
+                  const anime = await getAnimeById(numericId);
+                  alSpan.addMetadata({
+                    anilistEpisodes: anime.episodes ?? null,
+                  });
+                  return anime;
+                },
+                { numericId }
+              );
+              if (aniListAnime.episodes && aniListAnime.episodes > 0) {
+                totalEpisodes = aniListAnime.episodes;
+              }
+            } catch (err: any) {
+              console.warn(`[AniKoto Provider] AniList episode lookup failed: ${err.message}`);
+            }
+
+            // Fallback to MegaPlay content units if AniList metadata returned 1 or 0
+            if (totalEpisodes <= 1) {
+              traceIncrement("anikotoMegaplayFallbacks");
+              traceEvent("anikoto-megaplay-fallback-triggered", { numericId });
+              try {
+                const units = await traceStep(
+                  "anikoto-megaplay-fallback",
+                  async (mpSpan) => {
+                    const fetched = await sdkMegaPlay.fetchContentUnits(String(numericId));
+                    mpSpan.addMetadata({
+                      unitsReturned: fetched.length,
+                    });
+                    return fetched;
+                  },
+                  { numericId }
+                );
+                if (units.length > 1) {
+                  totalEpisodes = units.length;
+                }
+              } catch {
+                // keep totalEpisodes as 1
+              }
+            }
+
+            console.log(`[AniKoto Provider] Discovered ${totalEpisodes} episode(s) for AniList ID ${numericId}`);
+            getEpSpan.addMetadata({
+              source: "anilist_or_megaplay_fallback",
+              episodesReturned: totalEpisodes,
+            });
+
+            return Array.from({ length: totalEpisodes }, (_, i) => ({
+              id: `anikoto:${numericId}:${i + 1}`,
+              number: i + 1,
+              title: `Episode ${i + 1}`,
+              availableLanguages: ["sub", "dub"] as const,
+            }));
+          } catch (err: any) {
+            console.error(`[AniKoto Provider] getEpisodes error for AniList ID ${rawId}:`, err.message);
+            getEpSpan.addMetadata({
+              episodesReturned: 0,
+              error: err?.message ?? String(err),
+            });
+            return [];
+          }
+        }
+
+        getEpSpan.addMetadata({ episodesReturned: 0 });
         return [];
-      }
-    }
-
-    return [];
+      },
+      { mediaId }
+    );
   },
 
   async getStream(episodeId: string): Promise<ResolvedMediaStream> {

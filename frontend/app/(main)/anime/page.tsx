@@ -14,11 +14,12 @@ import {
     getUpcomingAnime,
 } from "@/features/anime";
 import type { HeroAnime, SectionAnime } from "@/features/anime";
-
+import { useEffect } from "react";
 
 function extractData<T>(result: PromiseSettledResult<T>, fallback: T): T {
     return result.status === "fulfilled" ? result.value : fallback;
 }
+
 
 export default async function AnimePage() {
     const [heroResult, trendingResult, popularResult, topRatedResult, seasonResult, upcomingResult] =
@@ -42,11 +43,11 @@ export default async function AnimePage() {
         <main className="min-h-screen w-full">
             <HeroCarousel data={heroData} />
 
-            <div className="relative z-10 flex w-full flex-col gap-10 px-6 md:px-22 pt-4 pb-8 -mt-4">
+            <div className="relative  z-10 flex w-full flex-col gap-10 px-6 md:px-22 pt-4 pb-8 -mt-4">
                 <TrendingSection data={trendingData} />
                 <LazySection title="Popular Anime">
-                    <PopularSection data={popularData} />
-                </LazySection>
+            <PopularSection data={popularData} />
+          </LazySection>
                 <LazySection title="Top Rated">
                     <TopRatedSection data={topRatedData} />
                 </LazySection>

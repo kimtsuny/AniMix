@@ -9,6 +9,13 @@ import {
   resolveAnonymousSeasonEpisodes,
   resolveAnonymousSeasons,
 } from "../services/anime/anonymous-anime.service.js";
+import {
+  finishTrace,
+  traceEvent,
+  updateTraceRequest,
+  withTrace,
+  type TraceStatus,
+} from "../utils/performance-tracer.js";
 
 export async function getAnimeSeasons(
   req: Request,
@@ -154,112 +161,155 @@ export async function getSeasonEpisodes(
   req: Request,
   res: Response
 ): Promise<void> {
-  const reqStart = performance.now();
-  try {
-    const anilistId = Number(req.params.animeId);
-    const seasonNumber = Number(req.params.seasonNumber);
+  const isAuthenticated = !!req.user;
 
-    if (
-      !Number.isInteger(anilistId) ||
-      anilistId <= 0 ||
-      !Number.isInteger(seasonNumber) ||
-      seasonNumber < 0
-    ) {
-      res.status(400).json({
-        message: "Invalid anime ID or season number",
-      });
-      return;
-    }
+  const executeGetSeasonEpisodes = async (): Promise<void> => {
+    const reqStart = performance.now();
+    let traceStatus: TraceStatus = "success";
 
-    const query = req.query || {};
-    let offset: number | undefined;
-    let limit: number | undefined;
+    try {
+      const anilistId = Number(req.params.animeId);
+      const seasonNumber = Number(req.params.seasonNumber);
 
-    if (query.offset !== undefined) {
-      const parsedOffset = Number(query.offset);
-      if (!Number.isInteger(parsedOffset) || parsedOffset < 0) {
-        res.status(400).json({
-          message: "Invalid offset parameter. Must be a non-negative integer.",
-        });
-        return;
-      }
-      offset = parsedOffset;
-    }
-
-    if (query.limit !== undefined) {
-      const parsedLimit = Number(query.limit);
       if (
-        !Number.isInteger(parsedLimit) ||
-        parsedLimit <= 0 ||
-        parsedLimit > 100
+        !Number.isInteger(anilistId) ||
+        anilistId <= 0 ||
+        !Number.isInteger(seasonNumber) ||
+        seasonNumber < 0
       ) {
+        if (!isAuthenticated) {
+          traceStatus = "error";
+          updateTraceRequest({ httpStatus: 400 });
+          traceEvent("validation-failed", {
+            reason: "invalid_anime_id_or_season_number",
+          });
+        }
         res.status(400).json({
-          message: "Invalid limit parameter. Must be between 1 and 100.",
-        });
-        return;
-      }
-      limit = parsedLimit;
-    }
-
-    const isAuthenticated = !!req.user;
-
-    // ============================================================
-    // ANONYMOUS VISITOR MODE
-    // - Zero database reads/writes
-    // - Zero caching
-    // - Live AniList + AniKoto matching & season resolution
-    // ============================================================
-    if (!isAuthenticated) {
-      console.log(
-        `[Anime Controller] Anonymous request for anime #${anilistId}, season #${seasonNumber}. Resolving live without DB...`
-      );
-
-      const result = await resolveAnonymousSeasonEpisodes(
-        anilistId,
-        seasonNumber
-      );
-
-      if (!result) {
-        res.status(404).json({
-          message: `[Anime Controller] Season ${seasonNumber} for Anime #${anilistId} could not be resolved.`,
+          message: "Invalid anime ID or season number",
         });
         return;
       }
 
-      console.log(
-        `[Performance] total anonymous getSeasonEpisodes request time: ${(
-          performance.now() - reqStart
-        ).toFixed(1)} ms`
-      );
+      const query = req.query || {};
+      let offset: number | undefined;
+      let limit: number | undefined;
 
-      if (limit !== undefined) {
-        const start = offset ?? 0;
-        const total = result.season.episodes.length;
-        const paginatedEpisodes = result.season.episodes.slice(
-          start,
-          start + limit
+      if (query.offset !== undefined) {
+        const parsedOffset = Number(query.offset);
+        if (!Number.isInteger(parsedOffset) || parsedOffset < 0) {
+          if (!isAuthenticated) {
+            traceStatus = "error";
+            updateTraceRequest({ animeId: anilistId, seasonNumber, httpStatus: 400 });
+            traceEvent("validation-failed", { reason: "invalid_offset" });
+          }
+          res.status(400).json({
+            message: "Invalid offset parameter. Must be a non-negative integer.",
+          });
+          return;
+        }
+        offset = parsedOffset;
+      }
+
+      if (query.limit !== undefined) {
+        const parsedLimit = Number(query.limit);
+        if (
+          !Number.isInteger(parsedLimit) ||
+          parsedLimit <= 0 ||
+          parsedLimit > 100
+        ) {
+          if (!isAuthenticated) {
+            traceStatus = "error";
+            updateTraceRequest({ animeId: anilistId, seasonNumber, httpStatus: 400 });
+            traceEvent("validation-failed", { reason: "invalid_limit" });
+          }
+          res.status(400).json({
+            message: "Invalid limit parameter. Must be between 1 and 100.",
+          });
+          return;
+        }
+        limit = parsedLimit;
+      }
+
+      if (!isAuthenticated) {
+        updateTraceRequest({
+          animeId: anilistId,
+          seasonNumber,
+          offset: offset ?? null,
+          limit: limit ?? null,
+          paginated: limit !== undefined,
+          mode: "guest",
+        });
+      }
+
+      // ============================================================
+      // ANONYMOUS VISITOR MODE
+      // - Zero database reads/writes
+      // - Zero caching
+      // - Live AniList + AniKoto matching & season resolution
+      // ============================================================
+      if (!isAuthenticated) {
+        console.log(
+          `[Anime Controller] Anonymous request for anime #${anilistId}, season #${seasonNumber}. Resolving live without DB...`
         );
 
-        res.status(200).json({
-          anime: result.anime,
-          seasons: result.seasons,
-          season: {
-            ...result.season,
-            episodes: paginatedEpisodes,
-          },
-          pagination: {
-            offset: start,
-            limit,
-            total,
-            hasMore: start + limit < total,
-          },
+        const result = await resolveAnonymousSeasonEpisodes(
+          anilistId,
+          seasonNumber
+        );
+
+        if (!result) {
+          traceStatus = "error";
+          updateTraceRequest({ httpStatus: 404 });
+          traceEvent("season-not-resolved", {
+            animeId: anilistId,
+            seasonNumber,
+          });
+          res.status(404).json({
+            message: `[Anime Controller] Season ${seasonNumber} for Anime #${anilistId} could not be resolved.`,
+          });
+          return;
+        }
+
+        if (limit !== undefined) {
+          const start = offset ?? 0;
+          const total = result.season.episodes.length;
+          const paginatedEpisodes = result.season.episodes.slice(
+            start,
+            start + limit
+          );
+
+          updateTraceRequest({
+            httpStatus: 200,
+            totalEpisodes: total,
+            returnedEpisodes: paginatedEpisodes.length,
+          });
+
+          res.status(200).json({
+            anime: result.anime,
+            seasons: result.seasons,
+            season: {
+              ...result.season,
+              episodes: paginatedEpisodes,
+            },
+            pagination: {
+              offset: start,
+              limit,
+              total,
+              hasMore: start + limit < total,
+            },
+          });
+          return;
+        }
+
+        updateTraceRequest({
+          httpStatus: 200,
+          totalEpisodes: result.season.episodes.length,
+          returnedEpisodes: result.season.episodes.length,
         });
+
+        res.status(200).json(result);
         return;
       }
-
-      res.status(200).json(result);
-      return;
-    }
 
     // ============================================================
     // AUTHENTICATED USER MODE (DB-first)
@@ -581,6 +631,13 @@ export async function getSeasonEpisodes(
 
     res.status(200).json(responsePayload);
   } catch (error: unknown) {
+    if (!isAuthenticated) {
+      traceStatus = "error";
+      updateTraceRequest({ httpStatus: 500 });
+      traceEvent("request-exception", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
     console.error(
       "[Anime Controller] Failed to get season episodes:",
       error
@@ -592,5 +649,37 @@ export async function getSeasonEpisodes(
           ? error.message
           : "Internal server error",
     });
+  } finally {
+    if (!isAuthenticated) {
+      finishTrace(traceStatus);
+    }
   }
+  };
+
+  if (!isAuthenticated) {
+    const rawAnimeId = Array.isArray(req.params?.animeId)
+      ? req.params.animeId[0]
+      : req.params?.animeId;
+    const rawSeasonNumber = Array.isArray(req.params?.seasonNumber)
+      ? req.params.seasonNumber[0]
+      : req.params?.seasonNumber;
+    const rawOffset =
+      typeof req.query?.offset === "string" ? req.query.offset : null;
+    const rawLimit =
+      typeof req.query?.limit === "string" ? req.query.limit : null;
+
+    await withTrace(
+      {
+        animeId: rawAnimeId ?? null,
+        seasonNumber: rawSeasonNumber ?? null,
+        offset: rawOffset,
+        limit: rawLimit,
+        mode: "guest",
+      },
+      executeGetSeasonEpisodes
+    );
+    return;
+  }
+
+  await executeGetSeasonEpisodes();
 }

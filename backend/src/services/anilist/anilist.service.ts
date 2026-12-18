@@ -1,4 +1,10 @@
 
+import {
+  traceEvent,
+  traceIncrement,
+  traceStep,
+} from "../../utils/performance-tracer.js";
+
 const ANILIST_API_URL = "https://graphql.anilist.co";
 
 /* =========================================
@@ -18,13 +24,25 @@ interface AniListRateLimit {
   retryAfter: string | null;
 }
 
-function getRateLimitHeaders(headers: Headers): AniListRateLimit {
+function getRateLimitHeaders(headers?: Headers | null): AniListRateLimit {
   return {
-    limit: headers.get("X-RateLimit-Limit"),
-    remaining: headers.get("X-RateLimit-Remaining"),
-    reset: headers.get("X-RateLimit-Reset"),
-    retryAfter: headers.get("Retry-After"),
+    limit: headers?.get?.("X-RateLimit-Limit") ?? null,
+    remaining: headers?.get?.("X-RateLimit-Remaining") ?? null,
+    reset: headers?.get?.("X-RateLimit-Reset") ?? null,
+    retryAfter: headers?.get?.("Retry-After") ?? null,
   };
+}
+
+function isTimeoutError(error: unknown): boolean {
+  if (!error) return false;
+  if (error instanceof Error) {
+    return (
+      error.name === "AbortError" ||
+      error.name === "TimeoutError" ||
+      /timeout|timed out|aborted/i.test(error.message)
+    );
+  }
+  return /timeout|timed out|aborted/i.test(String(error));
 }
 
 async function monitoredAniListFetch(
@@ -44,14 +62,50 @@ async function monitoredAniListFetch(
   console.info("[AniList] Request Started", logMetadata);
 
   try {
-    const response = await fetch(ANILIST_API_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
+    const response = await traceStep(
+      "anilist-http-request",
+      async (span) => {
+        traceIncrement("aniListRequests");
+        try {
+          const res = await fetch(ANILIST_API_URL, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/json",
+            },
+            body,
+          });
+          const rateLimit = getRateLimitHeaders(res.headers);
+          span.addMetadata({
+            httpStatus: res.status,
+            ok: res.ok,
+            rateLimited: res.status === 429,
+            rateLimit,
+          });
+          if (!res.ok) {
+            traceIncrement("aniListErrors");
+            if (res.status === 429) {
+              traceIncrement("aniListRateLimits");
+            }
+          }
+          return res;
+        } catch (err) {
+          const isTimeout = isTimeoutError(err);
+          traceIncrement("aniListErrors");
+          if (isTimeout) traceIncrement("aniListTimeouts");
+          span.addMetadata({
+            isTimeout,
+          });
+          throw err;
+        }
       },
-      body,
-    });
+      {
+        operationName: metadata.operationName,
+        requestType: metadata.requestType,
+        batchSize: metadata.requestedIds.length,
+        retryCount: 0,
+      }
+    );
 
     const durationMs = Math.round(
       performance.now() - startTime
@@ -539,7 +593,19 @@ export async function getAnimeBasicByIds(
     }
   }
 
+  const cacheHitCount = uniqueIds.length - uncachedIds.length;
+  if (cacheHitCount > 0) {
+    traceIncrement("aniListCacheHits", cacheHitCount);
+  }
+
   if (uncachedIds.length === 0) {
+    traceEvent("anilist-batch-lookup", {
+      operationName: "AnimeBasicBatch",
+      requestedCount: uniqueIds.length,
+      cacheHits: cacheHitCount,
+      inFlightHits: 0,
+      fetchCount: 0,
+    });
     return uniqueIds
       .map((id) => resultsMap.get(id)!)
       .filter(Boolean);
@@ -578,6 +644,20 @@ export async function getAnimeBasicByIds(
   }
 
   let batchFetchPromise: Promise<void> | null = null;
+
+  if (inFlightPromises.length > 0) {
+    traceIncrement("aniListInFlightHits", inFlightPromises.length);
+  }
+  if (idsToFetch.length > 0) {
+    traceIncrement("aniListCacheMisses", idsToFetch.length);
+  }
+  traceEvent("anilist-batch-lookup", {
+    operationName: "AnimeBasicBatch",
+    requestedCount: uniqueIds.length,
+    cacheHits: cacheHitCount,
+    inFlightHits: inFlightPromises.length,
+    fetchCount: idsToFetch.length,
+  });
 
   if (idsToFetch.length > 0) {
     batchFetchPromise = (async () => {
@@ -715,14 +795,30 @@ export async function getAnimeById(
   const cached = animeCache.get(anilistId);
 
   if (cached && now - cached.timestamp < CACHE_TTL_MS) {
+    traceIncrement("aniListCacheHits");
+    traceEvent("anilist-cache-hit", {
+      operationName: "AnimeById",
+      animeId: anilistId,
+    });
     return cached.data;
   }
 
   const existingInFlight = inFlightRequests.get(anilistId);
 
   if (existingInFlight) {
-    return existingInFlight;
+    traceIncrement("aniListInFlightHits");
+    traceEvent("anilist-in-flight-hit", {
+      operationName: "AnimeById",
+      animeId: anilistId,
+    });
+    return traceStep(
+      "anilist-in-flight-wait",
+      () => existingInFlight,
+      { operationName: "AnimeById", animeId: anilistId }
+    );
   }
+
+  traceIncrement("aniListCacheMisses");
 
   const promise = (async () => {
     try {
